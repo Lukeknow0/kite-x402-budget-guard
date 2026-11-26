@@ -1,0 +1,8 @@
+{
+  "maxPerCallUsd": "0.05",
+  "dailyCapUsd": "1.00",
+  "allowedNetworks": ["eip155:2368"],
+  "requireCanonicalAsset": true,
+  "requireEip712Match": true,
+  "minNativeGasWei": "0"
+}

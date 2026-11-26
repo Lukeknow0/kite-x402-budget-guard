@@ -1,0 +1,21 @@
+{
+  "x402Version": 2,
+  "resource": {
+    "url": "https://api.example.invalid/v1/echo?message=hello",
+    "description": "Sample KiteAI Testnet x402 paid echo service"
+  },
+  "accepts": [
+    {
+      "scheme": "exact",
+      "network": "eip155:2368",
+      "asset": "0x38129cf4CE5E183eFF248F42A7D345Bb1B47621A",
+      "amount": "1000000000000000",
+      "payTo": "0x1111111111111111111111111111111111111111",
+      "maxTimeoutSeconds": 60,
+      "extra": {
+        "name": "pieUSD",
+        "version": "1"
+      }
+    }
+  ]
+}

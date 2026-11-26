@@ -1,0 +1,58 @@
+{
+  "name": "kite-x402-budget-guard",
+  "version": "0.1.0",
+  "description": "Spend policy engine and live KiteAI RPC/facilitator pre-flight guard for autonomous x402 agents",
+  "type": "module",
+  "license": "MIT",
+  "author": "Lukeknow0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lukeknow0/kite-x402-budget-guard.git"
+  },
+  "homepage": "https://github.com/Lukeknow0/kite-x402-budget-guard#readme",
+  "bugs": {
+    "url": "https://github.com/Lukeknow0/kite-x402-budget-guard/issues"
+  },
+  "keywords": [
+    "kiteai",
+    "kite",
+    "x402",
+    "ai-agent",
+    "budget-guard",
+    "spend-policy",
+    "pieusd",
+    "usdc"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "files": [
+    "dist",
+    "docs",
+    "README.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    ".env.example"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "kite-x402-budget-guard": "./dist/cli.js"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "rm -rf .test-dist && tsc -p tsconfig.test.json && node --test \".test-dist/test/*.test.js\"",
+    "check": "npm run typecheck && npm run build && npm test",
+    "start": "node dist/cli.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.9.3"
+  }
+}
