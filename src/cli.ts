@@ -2,8 +2,10 @@
 import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import {
+  MAX_PROBE_TIMEOUT_MS,
   fetchChallengeFromUrl,
   parseChallengeText,
+  readJsonBodyFile,
   type ParsedChallenge,
 } from "./challenge.js";
 import { SpendLedger, type LedgerEntryStatus } from "./ledger.js";
@@ -23,7 +25,7 @@ import {
   type PolicyDecision,
 } from "./policy.js";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 const HELP_TEXT = `kite-x402-budget-guard v${VERSION}
 Spend policy engine and live KiteAI RPC/facilitator pre-flight guard for x402 agents.
@@ -44,6 +46,9 @@ GLOBAL OPTIONS:
 
 PREFLIGHT OPTIONS:
   --url <url>                Probe a live HTTP(S) x402 endpoint or /.well-known/x402 URL
+  --method <GET|POST>        HTTP method for --url probes (default GET)
+  --body-file <path>         UTF-8 JSON regular file (max 16384 bytes) for --method POST probes
+  --timeout-ms <ms>          Timeout for --url probes (1-${MAX_PROBE_TIMEOUT_MS} ms, default 15000)
   --header <base64>          Decode a base64 PAYMENT-REQUIRED header value
   --challenge <path-or-json> Read an x402 JSON challenge file path or inline JSON string
   --policy <path>            Load policy defaults from a JSON file
@@ -79,6 +84,9 @@ async function resolveChallengeInput(values: {
   header?: string | undefined;
   challenge?: string | undefined;
   network?: string | undefined;
+  method?: string | undefined;
+  bodyFile?: string | undefined;
+  timeoutMs?: string | undefined;
 }): Promise<ParsedChallenge> {
   const sourcesCount = [values.url, values.header, values.challenge].filter(
     Boolean,
@@ -88,9 +96,47 @@ async function resolveChallengeInput(values: {
       "Specify exactly one challenge source: --url, --header, or --challenge",
     );
   }
+  if (!values.url) {
+    if (
+      values.method !== undefined ||
+      values.bodyFile !== undefined ||
+      values.timeoutMs !== undefined
+    ) {
+      throw new Error("--method, --body-file, and --timeout-ms require --url");
+    }
+  }
   if (values.url) {
+    const method = values.method ?? "GET";
+    if (method !== "GET" && method !== "POST") {
+      throw new Error(`Invalid --method "${method}"; expected GET or POST`);
+    }
+    if (values.bodyFile !== undefined && method !== "POST") {
+      throw new Error("--body-file requires --method POST");
+    }
+    let timeoutMs: number | undefined;
+    if (values.timeoutMs !== undefined) {
+      if (!/^\d+$/.test(values.timeoutMs)) {
+        throw new Error(
+          `Invalid --timeout-ms "${values.timeoutMs}"; expected integer between 1 and ${MAX_PROBE_TIMEOUT_MS}`,
+        );
+      }
+      const parsed = Number(values.timeoutMs);
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_PROBE_TIMEOUT_MS) {
+        throw new Error(
+          `Invalid --timeout-ms "${values.timeoutMs}"; expected integer between 1 and ${MAX_PROBE_TIMEOUT_MS}`,
+        );
+      }
+      timeoutMs = parsed;
+    }
+    const jsonBody =
+      values.bodyFile !== undefined
+        ? await readJsonBodyFile(values.bodyFile)
+        : undefined;
     return fetchChallengeFromUrl(values.url, {
       preferredNetwork: values.network,
+      method,
+      ...(jsonBody !== undefined ? { jsonBody } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     });
   }
   if (values.header) {
@@ -193,6 +239,9 @@ async function runPreflight(args: string[]): Promise<number> {
     args,
     options: {
       url: { type: "string" },
+      method: { type: "string" },
+      "body-file": { type: "string" },
+      "timeout-ms": { type: "string" },
       header: { type: "string" },
       challenge: { type: "string" },
       policy: { type: "string" },
@@ -262,6 +311,9 @@ async function runPreflight(args: string[]): Promise<number> {
     header: values.header,
     challenge: values.challenge,
     network: values.network ?? process.env["KITE_NETWORK"],
+    method: values.method,
+    bodyFile: values["body-file"],
+    timeoutMs: values["timeout-ms"],
   });
 
   const ledgerPath = values.ledger ?? process.env["KITE_LEDGER_PATH"];

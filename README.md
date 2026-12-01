@@ -95,6 +95,18 @@ Sample verified output against live `https://rpc-testnet.gokite.ai/` and `https:
 
 Exit codes: `0` = `ALLOW`, `2` = `DENY` (policy, balance, RPC, or facilitator rejection), `1` = invalid usage or runtime error.
 
+Probe a paid `POST` x402 endpoint (such as a `kite-x402-hono` route) without signing or paying:
+
+```sh
+node dist/cli.js preflight \
+  --url https://paid-api.example/v1/infer \
+  --method POST \
+  --body-file ./payload.json \
+  --timeout-ms 5000 \
+  --policy ./examples/policy.testnet.json \
+  --json
+```
+
 ### 3. Record settled payments & summarize daily budget (`record` / `summary`)
 
 ```sh
@@ -146,7 +158,7 @@ if (decision.decision !== "ALLOW") {
 
 ## Open Dev Data & Disclosure
 
-- **Open Dev Data status**: 尚未在 Open Dev Data 登记；本仓库提供公开源码、测试与实测调用链作为 KiteAI 生态关联核验依据，供组织者核验并办理生态登记。
+- **Open Dev Data status**: 已提交收录 PR [`electric-capital/crypto-ecosystems#3216`](https://github.com/electric-capital/crypto-ecosystems/pull/3216)（`open`，待合并及生态映射生效）；本仓库提供公开源码、测试与实测调用链作为 KiteAI 生态关联核验依据。
 - **AI Assistance Disclosure**: Core implementation, tests, and documentation were authored and reviewed with AI assistance by `Lukeknow0`, and verified locally with TypeScript, Node 22 tests, and live KiteAI Testnet RPC / Pieverse facilitator checks.
 
 ## Known Limitations

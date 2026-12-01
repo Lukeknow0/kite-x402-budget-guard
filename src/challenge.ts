@@ -1,3 +1,5 @@
+import { constants as fsConstants } from "node:fs";
+import { open } from "node:fs/promises";
 import {
   atomicToAtto,
   isValidEvmAddress,
@@ -6,6 +8,11 @@ import {
   resolveKiteNetwork,
   type KiteNetworkSpec,
 } from "./networks.js";
+
+export const MAX_CHALLENGE_BODY_BYTES = 16_384;
+export const MAX_CHALLENGE_RESPONSE_BYTES = 65_536;
+export const MAX_CHALLENGE_HEADER_CHARS = 65_536;
+export const MAX_PROBE_TIMEOUT_MS = 300_000;
 
 export interface PaymentOption {
   readonly scheme: string;
@@ -234,7 +241,123 @@ export interface FetchChallengeOptions {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly timeoutMs?: number | undefined;
   readonly preferredNetwork?: string | undefined;
-  readonly method?: string | undefined;
+  readonly method?: "GET" | "POST" | undefined;
+  readonly jsonBody?: string | undefined;
+  readonly maxResponseBytes?: number | undefined;
+}
+
+function discardResponseBody(response: Response | undefined): void {
+  try {
+    void response?.body?.cancel().catch(() => {});
+  } catch {
+    /* best effort */
+  }
+}
+
+/** Read a UTF-8 response body up to `maxBytes`, aborting/canceling oversized streams. */
+export async function readLimitedResponseText(
+  response: Response,
+  maxBytes = MAX_CHALLENGE_RESPONSE_BYTES,
+): Promise<string> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    throw new Error(`Invalid maxResponseBytes: ${String(maxBytes)}`);
+  }
+  const stream = response.body;
+  if (!stream) {
+    return "";
+  }
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let completed = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          /* best effort */
+        }
+        throw new Error(`Challenge response body exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(new Uint8Array(value));
+    }
+  } finally {
+    if (!completed) {
+      try {
+        void reader.cancel().catch(() => {});
+      } catch {
+        /* best effort */
+      }
+    }
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(combined);
+}
+
+/** Read a bounded UTF-8 JSON regular file non-blockingly (rejects FIFOs, directories, BOM, and oversized files). */
+export async function readJsonBodyFile(
+  filePath: string,
+  maxBytes = MAX_CHALLENGE_BODY_BYTES,
+): Promise<string> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    throw new Error(`Invalid maxBytes: ${String(maxBytes)}`);
+  }
+  const handle = await open(filePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw new Error(`Body file must be a regular UTF-8 JSON file: "${filePath}"`);
+    }
+    if (stat.size > maxBytes) {
+      throw new Error(`Body file exceeds maximum size of ${maxBytes} bytes`);
+    }
+    const bytes = Buffer.alloc(maxBytes + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const { bytesRead } = await handle.read(
+        bytes,
+        length,
+        bytes.length - length,
+        null,
+      );
+      if (bytesRead === 0) {
+        break;
+      }
+      length += bytesRead;
+    }
+    if (length > maxBytes) {
+      throw new Error(`Body file exceeds maximum size of ${maxBytes} bytes`);
+    }
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+        bytes.subarray(0, length),
+      );
+    } catch {
+      throw new Error(`Body file is not valid UTF-8: "${filePath}"`);
+    }
+    try {
+      JSON.parse(text);
+    } catch {
+      throw new Error(`Body file must contain valid JSON: "${filePath}"`);
+    }
+    return text;
+  } finally {
+    await handle.close();
+  }
 }
 
 /** Probe a live HTTP(S) x402 endpoint (402 challenge or 200 /.well-known/x402 discovery). */
@@ -251,29 +374,83 @@ export async function fetchChallengeFromUrl(
   if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
     throw new Error(`Unsupported URL protocol "${parsedUrl.protocol}"; expected http or https`);
   }
+  if (parsedUrl.username || parsedUrl.password || parsedUrl.hash) {
+    throw new Error("URL must not contain credentials or fragments");
+  }
+
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_PROBE_TIMEOUT_MS) {
+    throw new Error(`Probe timeout must be an integer between 1 and ${MAX_PROBE_TIMEOUT_MS} ms`);
+  }
+
+  const maxResponseBytes = options.maxResponseBytes ?? MAX_CHALLENGE_RESPONSE_BYTES;
+  if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1) {
+    throw new Error(`Invalid maxResponseBytes: ${String(maxResponseBytes)}`);
+  }
+
+  const method = options.method ?? "GET";
+  if ((method as string) !== "GET" && (method as string) !== "POST") {
+    throw new Error(`Unsupported probe HTTP method "${String(method)}"; expected GET or POST`);
+  }
+
+  const jsonBody = options.jsonBody;
+  if (jsonBody !== undefined) {
+    if (method !== "POST") {
+      throw new Error("JSON request body requires explicit POST method");
+    }
+    if (typeof jsonBody !== "string" || Buffer.byteLength(jsonBody, "utf8") > MAX_CHALLENGE_BODY_BYTES) {
+      throw new Error(`JSON request body must be UTF-8 text of at most ${MAX_CHALLENGE_BODY_BYTES} bytes`);
+    }
+    try {
+      JSON.parse(jsonBody);
+    } catch {
+      throw new Error("JSON request body must contain valid JSON");
+    }
+  }
 
   const fetchImpl = options.fetchImpl ?? fetch;
-  const timeoutMs = options.timeoutMs ?? 15_000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  let response: Response;
+  let response: Response | undefined;
   try {
     response = await fetchImpl(parsedUrl.toString(), {
-      method: options.method ?? "GET",
+      method,
       signal: controller.signal,
-      headers: { Accept: "application/json" },
+      redirect: "manual",
+      credentials: "omit",
+      headers: {
+        Accept: "application/json",
+        ...(jsonBody !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(jsonBody !== undefined ? { body: jsonBody } : {}),
     });
-  } finally {
-    clearTimeout(timer);
-  }
 
-  const headerValue = response.headers.get("payment-required");
-  if (response.status === 402) {
-    if (headerValue && headerValue.trim().length > 0) {
-      const decoded = decodePaymentRequiredHeader(headerValue);
+    if (response.status >= 300 && response.status < 400) {
+      throw new Error(`Refusing HTTP ${response.status} redirect from ${parsedUrl.toString()}`);
+    }
+
+    const headerValue = response.headers.get("payment-required");
+    if (response.status === 402) {
+      if (headerValue && headerValue.trim().length > 0) {
+        if (headerValue.length > MAX_CHALLENGE_HEADER_CHARS) {
+          throw new Error(`PAYMENT-REQUIRED header exceeds ${MAX_CHALLENGE_HEADER_CHARS} characters`);
+        }
+        const decoded = decodePaymentRequiredHeader(headerValue);
+        const parsed = parseChallengePayload(
+          decoded,
+          "url-402",
+          options.preferredNetwork,
+        );
+        return {
+          ...parsed,
+          resourceUrl: parsed.resourceUrl ?? parsedUrl.toString(),
+        };
+      }
+      const bodyText = await readLimitedResponseText(response, maxResponseBytes);
+      const jsonBodyResp = JSON.parse(bodyText) as unknown;
       const parsed = parseChallengePayload(
-        decoded,
+        jsonBodyResp,
         "url-402",
         options.preferredNetwork,
       );
@@ -282,34 +459,26 @@ export async function fetchChallengeFromUrl(
         resourceUrl: parsed.resourceUrl ?? parsedUrl.toString(),
       };
     }
-    const bodyText = await response.text();
-    const jsonBody = JSON.parse(bodyText) as unknown;
-    const parsed = parseChallengePayload(
-      jsonBody,
-      "url-402",
-      options.preferredNetwork,
-    );
-    return {
-      ...parsed,
-      resourceUrl: parsed.resourceUrl ?? parsedUrl.toString(),
-    };
-  }
 
-  if (response.ok) {
-    const bodyText = await response.text();
-    const jsonBody = JSON.parse(bodyText) as unknown;
-    const parsed = parseChallengePayload(
-      jsonBody,
-      "url-discovery",
-      options.preferredNetwork,
-    );
-    return {
-      ...parsed,
-      resourceUrl: parsed.resourceUrl ?? parsedUrl.toString(),
-    };
-  }
+    if (response.ok) {
+      const bodyText = await readLimitedResponseText(response, maxResponseBytes);
+      const jsonBodyResp = JSON.parse(bodyText) as unknown;
+      const parsed = parseChallengePayload(
+        jsonBodyResp,
+        "url-discovery",
+        options.preferredNetwork,
+      );
+      return {
+        ...parsed,
+        resourceUrl: parsed.resourceUrl ?? parsedUrl.toString(),
+      };
+    }
 
-  throw new Error(
-    `Expected HTTP 402 payment challenge or 200 discovery manifest from ${parsedUrl.toString()}, received HTTP ${response.status}`,
-  );
+    throw new Error(
+      `Expected HTTP 402 payment challenge or 200 discovery manifest from ${parsedUrl.toString()}, received HTTP ${response.status}`,
+    );
+  } finally {
+    clearTimeout(timer);
+    discardResponseBody(response);
+  }
 }

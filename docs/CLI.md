@@ -21,6 +21,9 @@ Evaluate an x402 challenge against spend policy, local ledger, KiteAI RPC, and x
 ```sh
 node dist/cli.js preflight \
   (--url <url> | --header <b64> | --challenge <file-or-json>) \
+  [--method <GET|POST>] \
+  [--body-file <path>] \
+  [--timeout-ms <ms>] \
   [--policy <path>] \
   [--network <net>] \
   [--max-per-call <usd>] \
@@ -36,6 +39,12 @@ node dist/cli.js preflight \
   [--skip-facilitator] \
   [--json]
 ```
+
+URL probe options & guards:
+- `--method <GET|POST>`: HTTP method for `--url` probes (default `GET`).
+- `--body-file <path>`: Regular UTF-8 JSON file (max `16384` bytes) sent as `application/json`; requires `--url` and `--method POST`.
+- `--timeout-ms <ms>`: Per-probe timeout (`1` to `300000` ms, default `15000`).
+- Live `--url` probes omit credentials, reject URLs containing embedded credentials or fragments, refuse `3xx` redirects, and bound response bodies (`65536` bytes) and `PAYMENT-REQUIRED` headers (`65536` chars).
 
 Exit codes:
 - `0`: `ALLOW`

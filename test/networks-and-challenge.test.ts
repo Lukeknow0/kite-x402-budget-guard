@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { afterEach, describe, it } from "node:test";
 import {
   KITE_NETWORKS,
+  MAX_CHALLENGE_BODY_BYTES,
   atomicToAtto,
   attoToAtomic,
   decodePaymentRequiredHeader,
@@ -14,8 +20,25 @@ import {
   parseChallengePayload,
   parseChallengeText,
   parseUsdToAtto,
+  readJsonBodyFile,
   resolveKiteNetwork,
 } from "../src/index.js";
+
+const execFileAsync = promisify(execFile);
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "kite-challenge-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 describe("KiteAI network registry & exact BigInt conversions", () => {
   it("resolves Kite Testnet via name, chainId, hex, and CAIP-2", () => {
@@ -185,5 +208,130 @@ describe("x402 v2 challenge & discovery parsing", () => {
       }),
     );
     await assert.rejects(() => fetchChallengeFromUrl("ftp://api.test/file"));
+  });
+
+  it("supports POST probing with UTF-8 JSON body and enforces manual redirect / omit credentials", async () => {
+    const b64 = Buffer.from(JSON.stringify(samplePayload), "utf8").toString(
+      "base64",
+    );
+    const seen: {
+      method?: string | undefined;
+      redirect?: RequestRedirect | undefined;
+      credentials?: RequestCredentials | undefined;
+      contentType?: string | null | undefined;
+      body?: unknown;
+    } = {};
+    const mockFetchPost: typeof fetch = async (_input, init) => {
+      seen.method = init?.method;
+      seen.redirect = init?.redirect;
+      seen.credentials = init?.credentials;
+      seen.contentType = new Headers(init?.headers).get("content-type");
+      seen.body = init?.body;
+      return new Response(null, {
+        status: 402,
+        headers: { "PAYMENT-REQUIRED": b64 },
+      });
+    };
+    const payloadText = '{"prompt":"你好 kite"}';
+    const parsed = await fetchChallengeFromUrl("https://api.test/v1/infer", {
+      method: "POST",
+      jsonBody: payloadText,
+      timeoutMs: 5000,
+      fetchImpl: mockFetchPost,
+    });
+    assert.equal(parsed.source, "url-402");
+    assert.equal(seen.method, "POST");
+    assert.equal(seen.redirect, "manual");
+    assert.equal(seen.credentials, "omit");
+    assert.equal(seen.contentType, "application/json");
+    assert.equal(seen.body, payloadText);
+  });
+
+  it("rejects redirects, credentials/fragments, oversized responses, invalid timeouts, and invalid POST bodies", async () => {
+    await assert.rejects(() =>
+      fetchChallengeFromUrl("https://user:pass@api.test/v1/data"),
+    );
+    await assert.rejects(() =>
+      fetchChallengeFromUrl("https://api.test/v1/data#frag"),
+    );
+    await assert.rejects(() =>
+      fetchChallengeFromUrl("https://api.test/v1/data", { timeoutMs: 0 }),
+    );
+    await assert.rejects(() =>
+      fetchChallengeFromUrl("https://api.test/v1/data", { timeoutMs: 300_001 }),
+    );
+    await assert.rejects(() =>
+      fetchChallengeFromUrl("https://api.test/v1/data", {
+        method: "GET",
+        jsonBody: "{}",
+      }),
+    );
+    await assert.rejects(() =>
+      fetchChallengeFromUrl("https://api.test/v1/data", {
+        method: "POST",
+        jsonBody: "{bad json",
+      }),
+    );
+    await assert.rejects(() =>
+      fetchChallengeFromUrl("https://api.test/v1/data", {
+        method: "POST",
+        jsonBody: JSON.stringify({ data: "x".repeat(MAX_CHALLENGE_BODY_BYTES) }),
+      }),
+    );
+
+    const mockRedirect: typeof fetch = async () =>
+      new Response(null, { status: 302, headers: { Location: "https://evil.test" } });
+    await assert.rejects(
+      () =>
+        fetchChallengeFromUrl("https://api.test/v1/data", {
+          fetchImpl: mockRedirect,
+        }),
+      /Refusing HTTP 302 redirect/,
+    );
+
+    const mockOversized: typeof fetch = async () =>
+      new Response(JSON.stringify(samplePayload), { status: 200 });
+    await assert.rejects(
+      () =>
+        fetchChallengeFromUrl("https://api.test/.well-known/x402", {
+          fetchImpl: mockOversized,
+          maxResponseBytes: 32,
+        }),
+      /exceeds 32 bytes/,
+    );
+  });
+
+  it("readJsonBodyFile validates size limits, UTF-8 JSON, BOM, directories, and FIFOs", async () => {
+    const dir = await makeTempDir();
+    const validFile = path.join(dir, "valid.json");
+    const validBody = '{"prompt":"kite"}';
+    await writeFile(validFile, validBody, "utf8");
+    assert.equal(await readJsonBodyFile(validFile), validBody);
+
+    const exactLimitFile = path.join(dir, "exact.json");
+    const exactBody = `"${"a".repeat(MAX_CHALLENGE_BODY_BYTES - 2)}"`;
+    assert.equal(Buffer.byteLength(exactBody, "utf8"), MAX_CHALLENGE_BODY_BYTES);
+    await writeFile(exactLimitFile, exactBody, "utf8");
+    assert.equal(await readJsonBodyFile(exactLimitFile), exactBody);
+
+    const tooBigFile = path.join(dir, "too-big.json");
+    await writeFile(tooBigFile, `"${"a".repeat(MAX_CHALLENGE_BODY_BYTES)}"`, "utf8");
+    await assert.rejects(() => readJsonBodyFile(tooBigFile), /exceeds maximum size/);
+
+    const bomFile = path.join(dir, "bom.json");
+    await writeFile(bomFile, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("{}")]));
+    await assert.rejects(() => readJsonBodyFile(bomFile), /valid JSON/);
+
+    const invalidUtf8 = path.join(dir, "bad-utf8.json");
+    await writeFile(invalidUtf8, Buffer.from([0x22, 0xff, 0x22]));
+    await assert.rejects(() => readJsonBodyFile(invalidUtf8), /valid UTF-8/);
+
+    await assert.rejects(() => readJsonBodyFile(dir), /regular UTF-8 JSON file/);
+
+    if (process.platform !== "win32") {
+      const fifoPath = path.join(dir, "pipe.fifo");
+      await execFileAsync("mkfifo", [fifoPath]);
+      await assert.rejects(() => readJsonBodyFile(fifoPath), /regular UTF-8 JSON file/);
+    }
   });
 });

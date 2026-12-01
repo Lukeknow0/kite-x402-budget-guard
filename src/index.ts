@@ -17,10 +17,16 @@ export {
 } from "./networks.js";
 
 export {
+  MAX_CHALLENGE_BODY_BYTES,
+  MAX_CHALLENGE_HEADER_CHARS,
+  MAX_CHALLENGE_RESPONSE_BYTES,
+  MAX_PROBE_TIMEOUT_MS,
   decodePaymentRequiredHeader,
   fetchChallengeFromUrl,
   parseChallengePayload,
   parseChallengeText,
+  readJsonBodyFile,
+  readLimitedResponseText,
   type ChallengeSource,
   type FetchChallengeOptions,
   type ParsedChallenge,

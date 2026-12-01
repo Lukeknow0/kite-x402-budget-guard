@@ -2,6 +2,16 @@
 
 All notable changes to `kite-x402-budget-guard` are documented in this file.
 
+## [0.2.0] - 2026-12-01
+
+### Added
+- Support `POST` paid-endpoint probing in `fetchChallengeFromUrl()` and `preflight` CLI via `--method GET|POST`, `--body-file <path>`, and `--timeout-ms <ms>`.
+- Non-blocking `readJsonBodyFile()` (16 KiB UTF-8 JSON limit; rejects FIFOs, directories, and BOM) and bounded `readLimitedResponseText()` (64 KiB default response cap).
+- Explicit unit and CLI subprocess tests covering POST 402 challenges, HTTP redirect/credential rejection, response byte caps, and bounded `--body-file` reading.
+
+### Security & Reliability
+- Hardened `fetchChallengeFromUrl()` with `redirect: "manual"`, `credentials: "omit"`, URL credential/fragment rejection, timeout validation (`1-300000` ms), and response stream cancellation/cleanup.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import http from "node:http";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -196,5 +197,152 @@ describe("CLI subprocess exit codes & JSON output", () => {
     };
     assert.equal(summary.utcDaySpentUsd, "$0.0025");
     assert.equal(summary.dailyRemainingUsd, "$0.9975");
+  });
+
+  it("preflight probes local POST 402 endpoints with --body-file and rejects bad probe flags or redirects", async () => {
+    const dir = await makeTempDir();
+    const bodyFile = path.join(dir, "post-body.json");
+    const ledgerPath = path.join(dir, "ledger.jsonl");
+    const payloadText = '{"prompt":"kite preflight"}';
+    await writeFile(bodyFile, payloadText, "utf8");
+
+    const challenge = {
+      x402Version: 2,
+      accepts: [
+        {
+          scheme: "exact",
+          network: "eip155:2368",
+          asset: "0x38129cf4CE5E183eFF248F42A7D345Bb1B47621A",
+          amount: "10000000000000000", // $0.01
+          payTo: "0x1111111111111111111111111111111111111111",
+          extra: { name: "pieUSD", version: "1" },
+        },
+      ],
+    };
+    const encodedHeader = Buffer.from(JSON.stringify(challenge), "utf8").toString(
+      "base64",
+    );
+
+    const seenRequests: {
+      url?: string | undefined;
+      method?: string | undefined;
+      body: string;
+      contentType?: string | undefined;
+      hasAuth: boolean;
+      hasCookie: boolean;
+    }[] = [];
+
+    const server = http.createServer((req, res) => {
+      if (req.url === "/redirect") {
+        res.writeHead(302, { Location: "/v1/infer" });
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        seenRequests.push({
+          url: req.url,
+          method: req.method,
+          body: rawBody,
+          contentType: req.headers["content-type"],
+          hasAuth: req.headers["authorization"] !== undefined,
+          hasCookie: req.headers["cookie"] !== undefined,
+        });
+        if (
+          req.url === "/v1/infer" &&
+          req.method === "POST" &&
+          req.headers["content-type"] === "application/json" &&
+          rawBody === payloadText
+        ) {
+          res.writeHead(402, { "PAYMENT-REQUIRED": encodedHeader });
+          res.end();
+          return;
+        }
+        res.writeHead(400);
+        res.end("bad request");
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Expected ephemeral TCP port");
+    }
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const { stdout } = await execFileAsync("node", [
+        cliPath,
+        "preflight",
+        "--url",
+        `${baseUrl}/v1/infer`,
+        "--method",
+        "POST",
+        "--body-file",
+        bodyFile,
+        "--timeout-ms",
+        "5000",
+        "--ledger",
+        ledgerPath,
+        "--max-per-call",
+        "0.05",
+        "--skip-rpc",
+        "--skip-facilitator",
+        "--json",
+      ]);
+      const decision = JSON.parse(stdout) as { decision: string; network: string };
+      assert.equal(decision.decision, "ALLOW");
+      assert.equal(decision.network, "eip155:2368");
+      assert.equal(seenRequests.length, 1);
+      assert.equal(seenRequests[0]?.hasAuth, false);
+      assert.equal(seenRequests[0]?.hasCookie, false);
+
+      for (const badArgs of [
+        [
+          "preflight",
+          "--url",
+          `${baseUrl}/v1/infer`,
+          "--body-file",
+          bodyFile,
+          "--skip-rpc",
+          "--skip-facilitator",
+        ],
+        [
+          "preflight",
+          "--challenge",
+          JSON.stringify(challenge),
+          "--method",
+          "POST",
+          "--skip-rpc",
+          "--skip-facilitator",
+        ],
+        [
+          "preflight",
+          "--url",
+          `${baseUrl}/v1/infer`,
+          "--timeout-ms",
+          "0",
+          "--skip-rpc",
+          "--skip-facilitator",
+        ],
+        [
+          "preflight",
+          "--url",
+          `${baseUrl}/redirect`,
+          "--skip-rpc",
+          "--skip-facilitator",
+        ],
+      ]) {
+        await assert.rejects(
+          () => execFileAsync("node", [cliPath, ...badArgs]),
+          (err: unknown) => (err as { code?: number }).code === 1,
+        );
+      }
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

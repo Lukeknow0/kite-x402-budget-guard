@@ -15,13 +15,14 @@ npm run check       # Run typecheck + build + test sequentially
   - Resolving Kite Testnet (`eip155:2368`, `2368`, `0x940`, `testnet`) and Mainnet (`eip155:2366`, `2366`, `0x93e`, `mainnet`).
   - Exact 18-decimal `pieUSD` and 6-decimal `USDC.e` conversion and rejection of malformed/over-precision USD inputs.
   - Base64/base64url `PAYMENT-REQUIRED` decoding, discovery manifests, HTTP `402` & `200` probing, and invalid `payTo` / zero-amount rejection.
+  - POST paid-endpoint probing (`jsonBody`), non-blocking bounded `readJsonBodyFile` (16 KiB limit, FIFO/directory/BOM rejection), `3xx` redirect refusal, URL credential/fragment rejection, and bounded response stream reading (`maxResponseBytes`).
 - **Policy Engine & RPC/Facilitator Mocks** (`test/policy-and-rpc.test.ts`):
   - Exact per-call cap boundary (+/- 1 atomic unit), cumulative UTC-day cap with existing ledger records.
   - Untrusted asset rejection, EIP-712 domain mismatch, `blockedPayees`, and `allowedPayees`.
   - Mocked JSON-RPC `eth_chainId` mismatch, ERC-20 `balanceOf` & native `eth_getBalance` checks, and facilitator `/supported` verification.
 - **Ledger & CLI Integration** (`test/ledger-and-cli.test.ts`):
   - JSONL append-only persistence, `txHash` & `idempotencyKey` deduplication, exclusion of `failed` entries from totals.
-  - Real CLI subprocess exit codes (`0` ALLOW, `2` DENY, `1` invalid arguments).
+  - Real CLI subprocess exit codes (`0` ALLOW, `2` DENY, `1` invalid arguments), including local loopback HTTP `POST` `--body-file` / `--timeout-ms` probing and `3xx` redirect rejection.
 
 ## Live Smoke Check (Kite Testnet + Pieverse Facilitator)
 
