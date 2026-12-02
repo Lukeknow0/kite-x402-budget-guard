@@ -28,8 +28,8 @@ kite-x402-budget-guard/
    - Selects the matching KiteAI option when `accepts[]` offers multiple networks.
 2. **Protocol & Policy Validation (`src/policy.ts`)**:
    - Resolves `eip155:2368` (`pieUSD`, 18 decimals) or `eip155:2366` (`USDC.e`, 6 decimals).
-   - Verifies canonical settlement asset address and EIP-712 `extra.name` / `extra.version` metadata (when present).
-   - Applies `blockedPayees`, `allowedPayees`, `allowedNetworks`, `maxPerCallAtto`, and UTC-day `dailyCapAtto` against the local ledger (`src/ledger.ts`).
+   - Verifies canonical settlement asset address, EIP-712 `extra.name` / `extra.version` metadata (when present), and challenge `maxTimeoutSeconds` bounds.
+   - Applies `blockedPayees`, `allowedPayees`, `allowedNetworks`, `maxPerCallAtto`, UTC-day `dailyCapAtto`, `rolling24hCapAtto`, `perPayeeDailyCapAtto`, and `maxTimeoutSeconds` against the local ledger (`src/ledger.ts`).
 3. **Live KiteAI Chain & Facilitator Verification (`src/kite-rpc.ts`)**:
    - Unless `--skip-rpc` is set, calls `eth_chainId` against the configured KiteAI RPC (`https://rpc-testnet.gokite.ai/` by default on testnet) and verifies chain ID alignment (`2368` / `2366`).
    - When `--wallet` is provided, queries native `KITE` gas via `eth_getBalance` and ERC-20 token balance via `eth_call` `balanceOf(address)` in parallel.

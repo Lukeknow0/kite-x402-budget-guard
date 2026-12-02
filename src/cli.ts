@@ -19,13 +19,15 @@ import {
   resolveKiteNetwork,
 } from "./networks.js";
 import {
+  MAX_POLICY_TIMEOUT_SECONDS,
   evaluatePreflight,
   loadPolicyFile,
+  parseMaxTimeoutSeconds,
   type BudgetPolicy,
   type PolicyDecision,
 } from "./policy.js";
 
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 
 const HELP_TEXT = `kite-x402-budget-guard v${VERSION}
 Spend policy engine and live KiteAI RPC/facilitator pre-flight guard for x402 agents.
@@ -53,9 +55,12 @@ PREFLIGHT OPTIONS:
   --challenge <path-or-json> Read an x402 JSON challenge file path or inline JSON string
   --policy <path>            Load policy defaults from a JSON file
   --network <net>            Preferred/allowed Kite network: testnet | mainnet | eip155:2368 | eip155:2366
-  --max-per-call <usd>       Maximum USD allowed per call (e.g. 0.05)
-  --daily-cap <usd>          Maximum UTC-day USD spend across ledger entries (e.g. 1.00)
-  --allow-payee <addr>       Repeatable allowed recipient EVM address
+  --max-per-call <usd>          Maximum USD allowed per call (e.g. 0.05)
+  --daily-cap <usd>             Maximum UTC-day USD spend across ledger entries (e.g. 1.00)
+  --rolling-24h-cap <usd>       Maximum rolling 24h USD spend across ledger entries (e.g. 1.50)
+  --per-payee-daily-cap <usd>   Maximum UTC-day USD spend per payTo recipient (e.g. 0.50)
+  --max-timeout-seconds <s>     Maximum accepted challenge maxTimeoutSeconds (1-${MAX_POLICY_TIMEOUT_SECONDS} s)
+  --allow-payee <addr>          Repeatable allowed recipient EVM address
   --block-payee <addr>       Repeatable blocked recipient EVM address
   --wallet <addr>            Buyer EVM address to check pieUSD/USDC.e & native KITE balance via RPC
   --rpc-url <url>            Override KiteAI JSON-RPC URL
@@ -64,6 +69,11 @@ PREFLIGHT OPTIONS:
   --ledger <path>            Path to JSONL spend ledger (default .kite-budget/ledger.jsonl)
   --skip-rpc                 Skip live JSON-RPC chain/balance checks
   --skip-facilitator         Skip live facilitator /supported check
+
+SUMMARY OPTIONS:
+  --ledger <path>            Path to JSONL spend ledger (default .kite-budget/ledger.jsonl)
+  --daily-cap <usd>          Optional UTC-day cap to calculate remaining daily budget
+  --rolling-24h-cap <usd>    Optional rolling 24h cap to calculate remaining rolling budget
 
 EXIT CODES:
   0  ALLOW / command succeeded
@@ -163,6 +173,27 @@ function printHumanDecision(decision: PolicyDecision): void {
       (decision.dailySpentAfterUsd ? ` after=${decision.dailySpentAfterUsd}` : "") +
       (decision.dailyCapUsd ? ` cap=${decision.dailyCapUsd}` : ""),
   );
+  console.log(
+    `Rolling24h: before=${decision.rolling24hSpentBeforeUsd}` +
+      (decision.rolling24hSpentAfterUsd ? ` after=${decision.rolling24hSpentAfterUsd}` : "") +
+      (decision.rolling24hCapUsd ? ` cap=${decision.rolling24hCapUsd}` : ""),
+  );
+  console.log(
+    `PayeeDay: before=${decision.payeeDailySpentBeforeUsd}` +
+      (decision.payeeDailySpentAfterUsd ? ` after=${decision.payeeDailySpentAfterUsd}` : "") +
+      (decision.perPayeeDailyCapUsd ? ` cap=${decision.perPayeeDailyCapUsd}` : ""),
+  );
+  if (
+    decision.challengeMaxTimeoutSeconds !== undefined ||
+    decision.policyMaxTimeoutSeconds !== undefined
+  ) {
+    console.log(
+      `Timeout:  challenge=${decision.challengeMaxTimeoutSeconds !== undefined ? `${decision.challengeMaxTimeoutSeconds}s` : "n/a"}` +
+        (decision.policyMaxTimeoutSeconds !== undefined
+          ? ` limit=${decision.policyMaxTimeoutSeconds}s`
+          : ""),
+    );
+  }
   if (decision.onChainCheck) {
     const oc = decision.onChainCheck;
     console.log(
@@ -248,6 +279,9 @@ async function runPreflight(args: string[]): Promise<number> {
       network: { type: "string" },
       "max-per-call": { type: "string" },
       "daily-cap": { type: "string" },
+      "rolling-24h-cap": { type: "string" },
+      "per-payee-daily-cap": { type: "string" },
+      "max-timeout-seconds": { type: "string" },
       "allow-payee": { type: "string", multiple: true },
       "block-payee": { type: "string", multiple: true },
       wallet: { type: "string" },
@@ -271,6 +305,12 @@ async function runPreflight(args: string[]): Promise<number> {
     values["max-per-call"] ?? process.env["KITE_MAX_PER_CALL_USD"];
   const dailyCapRaw =
     values["daily-cap"] ?? process.env["KITE_DAILY_CAP_USD"];
+  const rolling24hCapRaw =
+    values["rolling-24h-cap"] ?? process.env["KITE_ROLLING_24H_CAP_USD"];
+  const perPayeeDailyCapRaw =
+    values["per-payee-daily-cap"] ?? process.env["KITE_PER_PAYEE_DAILY_CAP_USD"];
+  const maxTimeoutSecondsRaw =
+    values["max-timeout-seconds"] ?? process.env["KITE_MAX_TIMEOUT_SECONDS"];
 
   let allowedNetworks = filePolicy.allowedNetworks;
   if (values.network) {
@@ -291,6 +331,18 @@ async function runPreflight(args: string[]): Promise<number> {
       dailyCapRaw !== undefined
         ? parseUsdToAtto(dailyCapRaw)
         : filePolicy.dailyCapAtto,
+    rolling24hCapAtto:
+      rolling24hCapRaw !== undefined
+        ? parseUsdToAtto(rolling24hCapRaw)
+        : filePolicy.rolling24hCapAtto,
+    perPayeeDailyCapAtto:
+      perPayeeDailyCapRaw !== undefined
+        ? parseUsdToAtto(perPayeeDailyCapRaw)
+        : filePolicy.perPayeeDailyCapAtto,
+    maxTimeoutSeconds:
+      maxTimeoutSecondsRaw !== undefined
+        ? parseMaxTimeoutSeconds(maxTimeoutSecondsRaw)
+        : filePolicy.maxTimeoutSeconds,
     allowedNetworks,
     allowedPayees:
       values["allow-payee"] && values["allow-payee"].length > 0
@@ -401,6 +453,7 @@ async function runSummary(args: string[]): Promise<number> {
     options: {
       ledger: { type: "string" },
       "daily-cap": { type: "string" },
+      "rolling-24h-cap": { type: "string" },
       json: { type: "boolean", default: false },
     },
     strict: true,
@@ -417,12 +470,31 @@ async function runSummary(args: string[]): Promise<number> {
         : 0n
       : undefined;
 
+  const rollingCapRaw =
+    values["rolling-24h-cap"] ?? process.env["KITE_ROLLING_24H_CAP_USD"];
+  const rolling24hCapAtto =
+    rollingCapRaw !== undefined ? parseUsdToAtto(rollingCapRaw) : undefined;
+  const rolling24hRemainingAtto =
+    rolling24hCapAtto !== undefined
+      ? rolling24hCapAtto > summary.rolling24hSpentAtto
+        ? rolling24hCapAtto - summary.rolling24hSpentAtto
+        : 0n
+      : undefined;
+
   const payload = {
     ...summary,
     dailyCapUsd:
       dailyCapAtto !== undefined ? formatAttoUsd(dailyCapAtto) : undefined,
     dailyRemainingUsd:
       remainingAtto !== undefined ? formatAttoUsd(remainingAtto) : undefined,
+    rolling24hCapUsd:
+      rolling24hCapAtto !== undefined
+        ? formatAttoUsd(rolling24hCapAtto)
+        : undefined,
+    rolling24hRemainingUsd:
+      rolling24hRemainingAtto !== undefined
+        ? formatAttoUsd(rolling24hRemainingAtto)
+        : undefined,
   };
 
   if (values.json) {
@@ -438,7 +510,12 @@ async function runSummary(args: string[]): Promise<number> {
           ? ` / ${payload.dailyCapUsd} (remaining ${payload.dailyRemainingUsd})`
           : ""),
     );
-    console.log(`Rolling 24h: ${payload.rolling24hSpentUsd}`);
+    console.log(
+      `Rolling 24h: ${payload.rolling24hSpentUsd}` +
+        (payload.rolling24hCapUsd
+          ? ` / ${payload.rolling24hCapUsd} (remaining ${payload.rolling24hRemainingUsd})`
+          : ""),
+    );
     console.log(`All time:    ${payload.allTimeSpentUsd}`);
   }
   return 0;

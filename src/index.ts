@@ -53,8 +53,10 @@ export {
 } from "./ledger.js";
 
 export {
+  MAX_POLICY_TIMEOUT_SECONDS,
   evaluatePreflight,
   loadPolicyFile,
+  parseMaxTimeoutSeconds,
   type BudgetPolicy,
   type PolicyDecision,
   type PolicyJsonFile,

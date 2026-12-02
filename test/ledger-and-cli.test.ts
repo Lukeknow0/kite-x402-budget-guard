@@ -79,6 +79,51 @@ describe("SpendLedger persistence & deduplication", () => {
     assert.equal(summary.utcDaySpentUsd, "$0.002");
     assert.equal(summary.rolling24hSpentUsd, "$0.005");
     assert.equal(summary.allTimeSpentUsd, "$0.005");
+    assert.equal(
+      summary.utcDayByPayeeUsd["0x1111111111111111111111111111111111111111"],
+      "$0.002",
+    );
+  });
+
+  it("aggregates utcDayByPayeeAtto/Usd with address case normalization and ignores failed entries", async () => {
+    const dir = await makeTempDir();
+    const ledger = new SpendLedger(path.join(dir, "ledger.jsonl"));
+
+    await ledger.appendEntry({
+      network: "testnet",
+      amountAtomic: "1000000000000000", // $0.001
+      payTo: "0xAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa",
+      timestampIso: "2026-12-02T01:00:00.000Z",
+    });
+    await ledger.appendEntry({
+      network: "testnet",
+      amountAtomic: "2000000000000000", // $0.002
+      payTo: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      timestampIso: "2026-12-02T02:00:00.000Z",
+    });
+    await ledger.appendEntry({
+      network: "testnet",
+      amountAtomic: "9000000000000000",
+      payTo: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      status: "failed",
+      timestampIso: "2026-12-02T03:00:00.000Z",
+    });
+    await ledger.appendEntry({
+      network: "mainnet",
+      amountAtomic: "4000", // $0.004
+      payTo: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      timestampIso: "2026-12-02T04:00:00.000Z",
+    });
+
+    const summary = await ledger.summarize(new Date("2026-12-02T12:00:00.000Z"));
+    assert.deepEqual(summary.utcDayByPayeeAtto, {
+      "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 3_000_000_000_000_000n,
+      "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": 4_000_000_000_000_000n,
+    });
+    assert.deepEqual(summary.utcDayByPayeeUsd, {
+      "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "$0.003",
+      "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": "$0.004",
+    });
   });
 });
 
@@ -344,5 +389,142 @@ describe("CLI subprocess exit codes & JSON output", () => {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("supports v0.2.1 CLI caps, --max-timeout-seconds, policy files, and summary --rolling-24h-cap", async () => {
+    const versionOut = await execFileAsync("node", [cliPath, "--version"]);
+    assert.equal(versionOut.stdout.trim(), "0.2.1");
+
+    const dir = await makeTempDir();
+    const ledgerPath = path.join(dir, "ledger.jsonl");
+    const challengePath = path.join(dir, "challenge.json");
+    const policyPath = path.join(dir, "policy.json");
+
+    const ledger = new SpendLedger(ledgerPath);
+    const nowMs = Date.now();
+    await ledger.appendEntry({
+      network: "testnet",
+      amountAtomic: "4000000000000000", // $0.004 inside rolling 24h (yesterday UTC if near midnight, or always inside 24h)
+      payTo: "0x2222222222222222222222222222222222222222",
+      timestampIso: new Date(nowMs - 3_600_000).toISOString(),
+    });
+    await ledger.appendEntry({
+      network: "testnet",
+      amountAtomic: "3000000000000000", // $0.003 today UTC for payee 0x1111...
+      payTo: "0x1111111111111111111111111111111111111111",
+      timestampIso: new Date(nowMs - 60_000).toISOString(),
+    });
+
+    await writeFile(
+      challengePath,
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: "exact",
+            network: "eip155:2368",
+            asset: "0x38129cf4CE5E183eFF248F42A7D345Bb1B47621A",
+            amount: "2000000000000000", // $0.002
+            payTo: "0x1111111111111111111111111111111111111111",
+            maxTimeoutSeconds: 600,
+          },
+        ],
+      }),
+    );
+
+    await writeFile(
+      policyPath,
+      JSON.stringify({
+        rolling24hCapUsd: "0.008",
+        perPayeeDailyCapUsd: "0.004",
+        maxTimeoutSeconds: 300,
+      }),
+    );
+
+    await assert.rejects(
+      () =>
+        execFileAsync("node", [
+          cliPath,
+          "preflight",
+          "--challenge",
+          challengePath,
+          "--policy",
+          policyPath,
+          "--ledger",
+          ledgerPath,
+          "--skip-rpc",
+          "--skip-facilitator",
+          "--json",
+        ]),
+      (err: unknown) => {
+        const execErr = err as { code?: number; stdout?: string };
+        assert.equal(execErr.code, 2);
+        const decision = JSON.parse(execErr.stdout ?? "{}") as {
+          decision: string;
+          reasons: { code: string }[];
+        };
+        assert.equal(decision.decision, "DENY");
+        const codes = decision.reasons.map((r) => r.code);
+        assert.ok(codes.includes("EXCEEDS_ROLLING_24H_CAP"));
+        assert.ok(codes.includes("EXCEEDS_PAYEE_DAILY_CAP"));
+        assert.ok(codes.includes("EXCESSIVE_TIMEOUT"));
+        return true;
+      },
+    );
+
+    // CLI flags override policy file caps cleanly.
+    const allowedCli = await execFileAsync("node", [
+      cliPath,
+      "preflight",
+      "--challenge",
+      challengePath,
+      "--policy",
+      policyPath,
+      "--ledger",
+      ledgerPath,
+      "--rolling-24h-cap",
+      "0.01",
+      "--per-payee-daily-cap",
+      "0.01",
+      "--max-timeout-seconds",
+      "600",
+      "--skip-rpc",
+      "--skip-facilitator",
+      "--json",
+    ]);
+    assert.equal(JSON.parse(allowedCli.stdout).decision, "ALLOW");
+
+    await assert.rejects(
+      () =>
+        execFileAsync("node", [
+          cliPath,
+          "preflight",
+          "--challenge",
+          challengePath,
+          "--max-timeout-seconds",
+          "999999",
+          "--skip-rpc",
+          "--skip-facilitator",
+        ]),
+      (err: unknown) => (err as { code?: number }).code === 1,
+    );
+
+    const summaryOut = await execFileAsync("node", [
+      cliPath,
+      "summary",
+      "--ledger",
+      ledgerPath,
+      "--rolling-24h-cap",
+      "0.01",
+      "--json",
+    ]);
+    const summaryJson = JSON.parse(summaryOut.stdout) as {
+      rolling24hSpentUsd: string;
+      rolling24hCapUsd: string;
+      rolling24hRemainingUsd: string;
+    };
+    assert.equal(summaryJson.rolling24hSpentUsd, "$0.007");
+    assert.equal(summaryJson.rolling24hCapUsd, "$0.01");
+    assert.equal(summaryJson.rolling24hRemainingUsd, "$0.003");
   });
 });

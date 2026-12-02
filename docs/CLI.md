@@ -28,6 +28,9 @@ node dist/cli.js preflight \
   [--network <net>] \
   [--max-per-call <usd>] \
   [--daily-cap <usd>] \
+  [--rolling-24h-cap <usd>] \
+  [--per-payee-daily-cap <usd>] \
+  [--max-timeout-seconds <s>] \
   [--allow-payee <addr>]... \
   [--block-payee <addr>]... \
   [--wallet <addr>] \
@@ -74,7 +77,7 @@ node dist/cli.js record \
 Report UTC-day, rolling-24h, and all-time spend totals from the JSONL ledger.
 
 ```sh
-node dist/cli.js summary [--ledger <path>] [--daily-cap <usd>] [--json]
+node dist/cli.js summary [--ledger <path>] [--daily-cap <usd>] [--rolling-24h-cap <usd>] [--json]
 ```
 
 ## Reason Codes
@@ -82,13 +85,16 @@ node dist/cli.js summary [--ledger <path>] [--daily-cap <usd>] [--json]
 | Code | Meaning |
 |---|---|
 | `UNSUPPORTED_NETWORK` | Network is not Kite Mainnet/Testnet or is excluded by `allowedNetworks` |
-| `INVALID_CHALLENGE` | Unsupported scheme or malformed challenge requirement |
+| `INVALID_CHALLENGE` | Unsupported scheme, invalid timeout, or malformed challenge requirement |
 | `UNTRUSTED_ASSET` | Asset contract does not match canonical `pieUSD` / `USDC.e` |
 | `EIP712_DOMAIN_MISMATCH` | Challenge `extra.name` or `extra.version` mismatches KiteAI canonical token domain |
 | `PAYEE_BLOCKED` | `payTo` address is listed in `blockedPayees` |
 | `PAYEE_NOT_IN_ALLOWLIST` | `allowedPayees` is configured and `payTo` is absent |
 | `EXCEEDS_PER_CALL_CAP` | Call amount exceeds `maxPerCallUsd` |
 | `EXCEEDS_DAILY_CAP` | UTC-day ledger spend + call amount exceeds `dailyCapUsd` |
+| `EXCEEDS_ROLLING_24H_CAP` | Rolling 24-hour ledger spend + call amount exceeds `rolling24hCapUsd` |
+| `EXCEEDS_PAYEE_DAILY_CAP` | UTC-day ledger spend to the same `payTo` + call amount exceeds `perPayeeDailyCapUsd` |
+| `EXCESSIVE_TIMEOUT` | Challenge `maxTimeoutSeconds` exceeds `maxTimeoutSeconds` policy cap (`1-86400` s) |
 | `RPC_CHAIN_MISMATCH` | KiteAI RPC `eth_chainId` differs from expected network chain ID |
 | `RPC_UNREACHABLE` | JSON-RPC request failed or timed out |
 | `INSUFFICIENT_TOKEN_BALANCE` | Buyer `pieUSD` / `USDC.e` balance is below required `amount` |
@@ -102,6 +108,9 @@ node dist/cli.js summary [--ledger <path>] [--daily-cap <usd>] [--json]
 {
   "maxPerCallUsd": "0.05",
   "dailyCapUsd": "1.00",
+  "rolling24hCapUsd": "1.50",
+  "perPayeeDailyCapUsd": "0.50",
+  "maxTimeoutSeconds": 300,
   "allowedNetworks": ["eip155:2368"],
   "allowedPayees": ["0x1111111111111111111111111111111111111111"],
   "blockedPayees": [],

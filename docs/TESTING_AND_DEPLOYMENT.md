@@ -17,12 +17,12 @@ npm run check       # Run typecheck + build + test sequentially
   - Base64/base64url `PAYMENT-REQUIRED` decoding, discovery manifests, HTTP `402` & `200` probing, and invalid `payTo` / zero-amount rejection.
   - POST paid-endpoint probing (`jsonBody`), non-blocking bounded `readJsonBodyFile` (16 KiB limit, FIFO/directory/BOM rejection), `3xx` redirect refusal, URL credential/fragment rejection, and bounded response stream reading (`maxResponseBytes`).
 - **Policy Engine & RPC/Facilitator Mocks** (`test/policy-and-rpc.test.ts`):
-  - Exact per-call cap boundary (+/- 1 atomic unit), cumulative UTC-day cap with existing ledger records.
+  - Exact per-call cap boundary (+/- 1 atomic unit), cumulative UTC-day cap, millisecond-exact rolling 24-hour cap (`rolling24hCapUsd`), per-recipient UTC-day cap (`perPayeeDailyCapUsd`), and `maxTimeoutSeconds` bounds (`1-86400` s) with policy file loading (`loadPolicyFile`).
   - Untrusted asset rejection, EIP-712 domain mismatch, `blockedPayees`, and `allowedPayees`.
   - Mocked JSON-RPC `eth_chainId` mismatch, ERC-20 `balanceOf` & native `eth_getBalance` checks, and facilitator `/supported` verification.
 - **Ledger & CLI Integration** (`test/ledger-and-cli.test.ts`):
-  - JSONL append-only persistence, `txHash` & `idempotencyKey` deduplication, exclusion of `failed` entries from totals.
-  - Real CLI subprocess exit codes (`0` ALLOW, `2` DENY, `1` invalid arguments), including local loopback HTTP `POST` `--body-file` / `--timeout-ms` probing and `3xx` redirect rejection.
+  - JSONL append-only persistence, `txHash` & `idempotencyKey` deduplication, per-`payTo` UTC-day aggregation, and exclusion of `failed` entries from totals.
+  - Real CLI subprocess exit codes (`0` ALLOW, `2` DENY, `1` invalid arguments), including local loopback HTTP `POST` `--body-file` / `--timeout-ms` probing, `3xx` redirect rejection, `--rolling-24h-cap` / `--per-payee-daily-cap` / `--max-timeout-seconds`, and `summary --rolling-24h-cap`.
 
 ## Live Smoke Check (Kite Testnet + Pieverse Facilitator)
 

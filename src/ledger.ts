@@ -51,6 +51,8 @@ export interface LedgerSummary {
   readonly allTimeSpentAtto: bigint;
   readonly allTimeSpentUsd: string;
   readonly byNetwork: Record<string, string>;
+  readonly utcDayByPayeeAtto: Record<string, bigint>;
+  readonly utcDayByPayeeUsd: Record<string, string>;
 }
 
 /** Append-only JSONL ledger tracking x402 spend with exact BigInt accounting and dedup keys. */
@@ -145,11 +147,15 @@ export class SpendLedger {
     return { added: true, entry };
   }
 
-  /** Aggregate exact UTC-day, rolling-24h, and all-time spend totals. */
+  /** Aggregate exact UTC-day, rolling-24h, per-payee daily, and all-time spend totals. */
   public async summarize(now = new Date()): Promise<LedgerSummary> {
+    if (!(now instanceof Date) || Number.isNaN(now.getTime())) {
+      throw new Error("Invalid ledger summary timestamp");
+    }
     const entries = await this.readEntries();
+    const nowMs = now.getTime();
     const utcDay = now.toISOString().slice(0, 10);
-    const cutoffMs = now.getTime() - 86_400_000;
+    const cutoffMs = nowMs - 86_400_000;
 
     let activeEntries = 0;
     let failedEntries = 0;
@@ -157,6 +163,7 @@ export class SpendLedger {
     let rolling24hSpentAtto = 0n;
     let allTimeSpentAtto = 0n;
     const byNetworkAtto = new Map<string, bigint>();
+    const utcDayByPayeeAttoMap = new Map<string, bigint>();
 
     for (const entry of entries) {
       if (entry.status === "failed") {
@@ -167,11 +174,19 @@ export class SpendLedger {
       const atto = parseNonNegativeBigInt(entry.amountAtto, "amountAtto");
       allTimeSpentAtto += atto;
 
-      if (entry.timestampIso.slice(0, 10) === utcDay) {
-        utcDaySpentAtto += atto;
-      }
       const entryMs = Date.parse(entry.timestampIso);
-      if (!Number.isNaN(entryMs) && entryMs >= cutoffMs && entryMs <= now.getTime()) {
+      const entryUtcDay = !Number.isNaN(entryMs)
+        ? new Date(entryMs).toISOString().slice(0, 10)
+        : entry.timestampIso.slice(0, 10);
+      if (entryUtcDay === utcDay) {
+        utcDaySpentAtto += atto;
+        const payeeKey = entry.payTo.trim().toLowerCase();
+        utcDayByPayeeAttoMap.set(
+          payeeKey,
+          (utcDayByPayeeAttoMap.get(payeeKey) ?? 0n) + atto,
+        );
+      }
+      if (!Number.isNaN(entryMs) && entryMs >= cutoffMs && entryMs <= nowMs) {
         rolling24hSpentAtto += atto;
       }
       byNetworkAtto.set(
@@ -184,6 +199,13 @@ export class SpendLedger {
     for (const [net, total] of byNetworkAtto.entries()) {
       byNetwork[net] = formatAttoUsd(total);
     }
+    const utcDayByPayeeAtto = Object.fromEntries(utcDayByPayeeAttoMap.entries());
+    const utcDayByPayeeUsd = Object.fromEntries(
+      Array.from(utcDayByPayeeAttoMap.entries(), ([payee, total]) => [
+        payee,
+        formatAttoUsd(total),
+      ]),
+    );
 
     return {
       ledgerPath: this.filePath,
@@ -198,6 +220,8 @@ export class SpendLedger {
       allTimeSpentAtto,
       allTimeSpentUsd: formatAttoUsd(allTimeSpentAtto),
       byNetwork,
+      utcDayByPayeeAtto,
+      utcDayByPayeeUsd,
     };
   }
 }

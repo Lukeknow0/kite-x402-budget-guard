@@ -6,8 +6,8 @@ A zero-runtime-dependency TypeScript CLI and SDK providing **buyer-side spend po
 
 Seller templates (such as [`kite-x402-hono`](https://github.com/BrKDDD/kite-x402-hono)) protect API providers with rate limits and payment verification. Autonomous **agent buyers** also need guardrails before spending `pieUSD` (KiteAI Testnet, 18 decimals) or `USDC.e` (KiteAI Mainnet, 6 decimals):
 
-- Does this 402 challenge or `/.well-known/x402` manifest match canonical KiteAI network IDs, settlement token contracts, and EIP-712 domains?
-- Does the call price stay within per-call and cumulative UTC-day USD budgets?
+- Does this 402 challenge or `/.well-known/x402` manifest match canonical KiteAI network IDs, settlement token contracts, EIP-712 domains, and `maxTimeoutSeconds` bounds?
+- Does the call price stay within per-call, UTC-day, rolling 24-hour, and per-payee daily USD budgets?
 - Is the recipient (`payTo`) non-zero, not blocked, and (if configured) on an explicit allowlist?
 - Does the configured KiteAI JSON-RPC node confirm the expected `eth_chainId` (`0x940` / `2368` or `0x93e` / `2366`), and does the buyer wallet hold enough `pieUSD` / `USDC.e` and native `KITE` gas?
 - Does the x402 facilitator (`/supported`) advertise `x402Version: 2` + `exact` for the target KiteAI CAIP-2 network?
@@ -117,7 +117,7 @@ node dist/cli.js record \
   --tx-hash 0xdeadbeef \
   --ledger ./.kite-budget/ledger.jsonl
 
-node dist/cli.js summary --daily-cap 1.00 --ledger ./.kite-budget/ledger.jsonl
+node dist/cli.js summary --daily-cap 1.00 --rolling-24h-cap 1.50 --ledger ./.kite-budget/ledger.jsonl
 ```
 
 ### 4. Library SDK Usage
@@ -138,6 +138,9 @@ const decision = await evaluatePreflight({
   policy: {
     maxPerCallAtto: parseUsdToAtto("0.05"),
     dailyCapAtto: parseUsdToAtto("1.00"),
+    rolling24hCapAtto: parseUsdToAtto("1.50"),
+    perPayeeDailyCapAtto: parseUsdToAtto("0.50"),
+    maxTimeoutSeconds: 300,
   },
   ledger,
   walletAddress: "0xYourBuyerAddress",

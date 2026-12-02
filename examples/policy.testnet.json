@@ -1,6 +1,9 @@
 {
   "maxPerCallUsd": "0.05",
   "dailyCapUsd": "1.00",
+  "rolling24hCapUsd": "1.50",
+  "perPayeeDailyCapUsd": "0.50",
+  "maxTimeoutSeconds": 300,
   "allowedNetworks": ["eip155:2368"],
   "requireCanonicalAsset": true,
   "requireEip712Match": true,

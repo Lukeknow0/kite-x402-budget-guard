@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -8,6 +8,7 @@ import {
   SpendLedger,
   encodeBalanceOfCall,
   evaluatePreflight,
+  loadPolicyFile,
   parseChallengePayload,
   parseUsdToAtto,
 } from "../src/index.js";
@@ -33,6 +34,7 @@ function makeKiteChallenge(overrides?: {
   amount?: string;
   payTo?: string;
   scheme?: string;
+  maxTimeoutSeconds?: number;
   extra?: Record<string, unknown>;
 }) {
   return parseChallengePayload(
@@ -46,6 +48,9 @@ function makeKiteChallenge(overrides?: {
           amount: overrides?.amount ?? "1000000000000000", // $0.001 pieUSD
           payTo:
             overrides?.payTo ?? "0x1111111111111111111111111111111111111111",
+          ...(overrides?.maxTimeoutSeconds !== undefined
+            ? { maxTimeoutSeconds: overrides.maxTimeoutSeconds }
+            : {}),
           extra: overrides?.extra ?? { name: "pieUSD", version: "1" },
         },
       ],
@@ -290,5 +295,195 @@ describe("Spend policy & live RPC/facilitator evaluation", () => {
       fetchImpl: makeMockNetworkFetch({ facilitatorStatus: 503 }),
     });
     assert.equal(unreachableFac.reasons[0]?.code, "FACILITATOR_UNREACHABLE");
+  });
+
+  it("enforces rolling24hCap with millisecond boundary and ignores failed or future records", async () => {
+    const ledger = await makeTempLedger();
+    const now = new Date("2026-12-02T12:00:00.000Z");
+
+    // Failed and future entries must never consume rolling-24h budget.
+    await ledger.appendEntry({
+      network: "testnet",
+      amountAtomic: "9000000000000000",
+      payTo: "0x1111111111111111111111111111111111111111",
+      status: "failed",
+      timestampIso: "2026-12-02T11:00:00.000Z",
+    });
+    await ledger.appendEntry({
+      network: "testnet",
+      amountAtomic: "9000000000000000",
+      payTo: "0x1111111111111111111111111111111111111111",
+      timestampIso: "2026-12-02T12:05:00.000Z",
+    });
+    // Exactly 24h ago (inclusive cutoff) -> counted.
+    await ledger.appendEntry({
+      network: "testnet",
+      amountAtomic: "4000000000000000", // $0.004
+      payTo: "0x1111111111111111111111111111111111111111",
+      timestampIso: "2026-12-01T12:00:00.000Z",
+    });
+
+    const denied = await evaluatePreflight({
+      challenge: makeKiteChallenge({ amount: "1000000000000001" }),
+      policy: { rolling24hCapAtto: parseUsdToAtto("0.005") },
+      ledger,
+      now,
+      checkRpc: false,
+      checkFacilitator: false,
+    });
+    assert.equal(denied.decision, "DENY");
+    assert.equal(denied.reasons[0]?.code, "EXCEEDS_ROLLING_24H_CAP");
+    assert.equal(denied.rolling24hSpentBeforeUsd, "$0.004");
+    assert.equal(denied.rolling24hCapUsd, "$0.005");
+
+    // Advance by 1 ms so the previous entry falls outside the rolling 24h window.
+    const allowed = await evaluatePreflight({
+      challenge: makeKiteChallenge({ amount: "5000000000000000" }),
+      policy: { rolling24hCapAtto: parseUsdToAtto("0.005") },
+      ledger,
+      now: new Date(now.getTime() + 1),
+      checkRpc: false,
+      checkFacilitator: false,
+    });
+    assert.equal(allowed.decision, "ALLOW");
+    assert.equal(allowed.rolling24hSpentBeforeUsd, "$0.00");
+    assert.equal(allowed.rolling24hSpentAfterUsd, "$0.005");
+  });
+
+  it("enforces perPayeeDailyCap per normalized payTo and isolates distinct recipients", async () => {
+    const ledger = await makeTempLedger();
+    const now = new Date("2026-12-02T10:00:00.000Z");
+    const payeeAUpper = "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const payeeALower = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const payeeB = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Prior UTC day spend to payeeA does not count toward today's UTC-day payee cap.
+    await ledger.appendEntry({
+      network: "testnet",
+      amountAtomic: "5000000000000000",
+      payTo: payeeAUpper,
+      timestampIso: "2026-12-01T23:59:59.999Z",
+    });
+    // Today's spend to payeeA ($0.003).
+    await ledger.appendEntry({
+      network: "testnet",
+      amountAtomic: "3000000000000000",
+      payTo: payeeAUpper,
+      timestampIso: "2026-12-02T01:00:00.000Z",
+    });
+    // Today's spend to payeeB ($0.005) must not affect payeeA.
+    await ledger.appendEntry({
+      network: "testnet",
+      amountAtomic: "5000000000000000",
+      payTo: payeeB,
+      timestampIso: "2026-12-02T02:00:00.000Z",
+    });
+
+    const deniedA = await evaluatePreflight({
+      challenge: makeKiteChallenge({
+        payTo: payeeALower,
+        amount: "2000000000000001",
+      }),
+      policy: { perPayeeDailyCapAtto: parseUsdToAtto("0.005") },
+      ledger,
+      now,
+      checkRpc: false,
+      checkFacilitator: false,
+    });
+    assert.equal(deniedA.decision, "DENY");
+    assert.equal(deniedA.reasons[0]?.code, "EXCEEDS_PAYEE_DAILY_CAP");
+    assert.equal(deniedA.payeeDailySpentBeforeUsd, "$0.003");
+    assert.equal(deniedA.perPayeeDailyCapUsd, "$0.005");
+
+    const allowedOtherPayee = await evaluatePreflight({
+      challenge: makeKiteChallenge({
+        payTo: "0xcccccccccccccccccccccccccccccccccccccccc",
+        amount: "5000000000000000",
+      }),
+      policy: { perPayeeDailyCapAtto: parseUsdToAtto("0.005") },
+      ledger,
+      now,
+      checkRpc: false,
+      checkFacilitator: false,
+    });
+    assert.equal(allowedOtherPayee.decision, "ALLOW");
+    assert.equal(allowedOtherPayee.payeeDailySpentBeforeUsd, "$0.00");
+    assert.equal(allowedOtherPayee.payeeDailySpentAfterUsd, "$0.005");
+  });
+
+  it("validates maxTimeoutSeconds boundaries and rejects invalid challenge or policy timeouts", async () => {
+    const exactBoundary = await evaluatePreflight({
+      challenge: makeKiteChallenge({ maxTimeoutSeconds: 300 }),
+      policy: { maxTimeoutSeconds: 300 },
+      checkRpc: false,
+      checkFacilitator: false,
+    });
+    assert.equal(exactBoundary.decision, "ALLOW");
+    assert.equal(exactBoundary.challengeMaxTimeoutSeconds, 300);
+    assert.equal(exactBoundary.policyMaxTimeoutSeconds, 300);
+
+    const exceeded = await evaluatePreflight({
+      challenge: makeKiteChallenge({ maxTimeoutSeconds: 301 }),
+      policy: { maxTimeoutSeconds: 300 },
+      checkRpc: false,
+      checkFacilitator: false,
+    });
+    assert.equal(exceeded.decision, "DENY");
+    assert.equal(exceeded.reasons[0]?.code, "EXCESSIVE_TIMEOUT");
+
+    for (const invalidTimeout of [0, -1, 1.5]) {
+      const badChallenge = await evaluatePreflight({
+        challenge: makeKiteChallenge({ maxTimeoutSeconds: invalidTimeout }),
+        policy: { maxTimeoutSeconds: 300 },
+        checkRpc: false,
+        checkFacilitator: false,
+      });
+      assert.equal(badChallenge.decision, "DENY");
+      assert.equal(badChallenge.reasons[0]?.code, "INVALID_CHALLENGE");
+    }
+
+    for (const badPolicyTimeout of [0, -1, 86_401, 1.5, Number.NaN]) {
+      await assert.rejects(() =>
+        evaluatePreflight({
+          challenge: makeKiteChallenge(),
+          policy: { maxTimeoutSeconds: badPolicyTimeout },
+          checkRpc: false,
+          checkFacilitator: false,
+        }),
+      );
+    }
+  });
+
+  it("loadPolicyFile parses v0.2.1 caps and rejects malformed policy files", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "kite-policy-test-"));
+    tempDirs.push(dir);
+    const validPath = path.join(dir, "policy.valid.json");
+    await writeFile(
+      validPath,
+      JSON.stringify({
+        maxPerCallUsd: "0.05",
+        dailyCapUsd: "1.00",
+        rolling24hCapUsd: "1.50",
+        perPayeeDailyCapUsd: "0.50",
+        maxTimeoutSeconds: 300,
+      }),
+    );
+
+    const loaded = await loadPolicyFile(validPath);
+    assert.equal(loaded.rolling24hCapAtto, parseUsdToAtto("1.50"));
+    assert.equal(loaded.perPayeeDailyCapAtto, parseUsdToAtto("0.50"));
+    assert.equal(loaded.maxTimeoutSeconds, 300);
+
+    for (const badPayload of [
+      "[]",
+      JSON.stringify({ maxTimeoutSeconds: 0 }),
+      JSON.stringify({ maxTimeoutSeconds: "300" }),
+      JSON.stringify({ rolling24hCapUsd: "-1" }),
+      JSON.stringify({ perPayeeDailyCapUsd: "0.1234567890123456789" }),
+    ]) {
+      const badPath = path.join(dir, "policy.bad.json");
+      await writeFile(badPath, badPayload);
+      await assert.rejects(() => loadPolicyFile(badPath));
+    }
   });
 });
